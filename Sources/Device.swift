@@ -24,6 +24,7 @@ enum X87 {
     private static let getID = dlsym(process, "IOHIDEventGetSenderID").map { unsafeBitCast($0, to: GetID.self) }
     static var supported: Bool { copyHID != nil && getID != nil }
     private static var known: [UInt64: Bool] = [:]
+    static func forgetSenders() { known.removeAll() }
 
     static func candidate(_ service: io_service_t) -> Int? {
         func get(_ key: String) -> AnyObject? {
@@ -68,17 +69,25 @@ enum X87 {
         return accepts(read(hid))
     }
 
-    static func candidates() -> [Int] {
+    static func candidates() -> [Int] { devices().map(\.location) }
+
+    static func registryID(_ service: io_service_t) -> UInt64? {
+        var id: UInt64 = 0
+        guard IORegistryEntryGetRegistryEntryID(service,&id) == KERN_SUCCESS, id != 0 else { return nil }
+        return id
+    }
+
+    static func devices() -> [(location: Int, registryID: UInt64)] {
         var iter: io_iterator_t = 0
         guard IOServiceGetMatchingServices(kIOMainPortDefault, IOServiceMatching("IOHIDEventService"), &iter) == 0
             else { return [] }
         defer { IOObjectRelease(iter) }
-        var list: [Int] = []
+        var list: [(location: Int, registryID: UInt64)] = []
         while true {
             let s = IOIteratorNext(iter)
             if s == 0 { return list }
             defer { IOObjectRelease(s) }
-            if let id = candidate(s) { list.append(id) }
+            if let location = candidate(s), let id = registryID(s) { list.append((location,id)) }
         }
     }
 }

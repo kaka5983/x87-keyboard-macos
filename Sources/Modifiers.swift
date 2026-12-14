@@ -4,7 +4,16 @@ import IOKit
 // The X87 reports the physical Alt keys as GUI and the Win keys as Alt.
 // The service-local mapping disappears when the Bluetooth device disconnects.
 final class Modifiers {
-    enum State: String { case absent, empty, mapped, stream, capsOnly, other, error }
+    enum State: String {
+        case absent, empty, mapped, stream, capsOnly, other, error
+        static func target(remote: Bool, swap: Bool) -> State {
+            remote ? (swap ? .stream : .empty) : (swap ? .mapped : .capsOnly)
+        }
+        func verified(remote: Bool, swap: Bool) -> State {
+            if self == .other || self == .absent || self == .error { return self }
+            return self == .target(remote:remote,swap:swap) ? self : .error
+        }
+    }
     var correctAlt: Bool { !UserDefaults.standard.bool(forKey:"nativeOrder") }
     private let src = "HIDKeyboardModifierMappingSrc", dst = "HIDKeyboardModifierMappingDst"
     private var pairs: [[String:UInt64]] {
@@ -49,7 +58,7 @@ final class Modifiers {
         let existing = state()
         // Never clear or replace someone else's remapping.
         let swap = correctAlt
-        let target: State = !enable ? .empty : remote ? (swap ? .stream : .empty) : (swap ? .mapped : .capsOnly)
+        let target: State = enable ? .target(remote:remote,swap:swap) : .empty
         guard existing != target, [.mapped,.stream,.capsOnly,.empty].contains(existing) else { return existing }
         if existing == .mapped || existing == .capsOnly { indicator(false) }
         let entries = enable ? (swap ? pairs : []) + (remote ? [] : capsPair) : []
@@ -60,12 +69,26 @@ final class Modifiers {
 
     private var port: IONotificationPortRef?
     private var iterator: io_iterator_t = 0
+    private var terminated: io_iterator_t = 0
+    private var deviceID: UInt64?
+    private var generation = 0
     private let queue = DispatchQueue(label:"local.x87.keyboard.modifiers")
     private var enabled = false
     private var streaming = false
     private var locked = false
     private var work: DispatchWorkItem?
     var changed: ((State) -> Void)?
+    private func invalidateWork() {
+        generation &+= 1
+        work?.cancel()
+        work = nil
+    }
+    private func disconnected() {
+        invalidateWork()
+        deviceID = nil
+        X87.forgetSenders()
+        changed?(.absent)
+    }
     private func indicator(_ on: Bool) {
         _ = property(["--set","{\"HIDCapsLockState\":\(on)}"])
     }
@@ -82,11 +105,19 @@ final class Modifiers {
         streaming = remote
         refresh()
     }
-    func start() {
+    func start(locked: Bool) {
+        self.locked = locked
         enabled = true
         if port == nil, let p = IONotificationPortCreate(kIOMainPortDefault) {
             port = p
             IONotificationPortSetDispatchQueue(p,.main)
+            if IOServiceAddMatchingNotification(p,kIOTerminatedNotification,
+                IOServiceMatching("IOHIDEventService"), { ref, iterator in
+                    guard let ref else { return }
+                    Unmanaged<Modifiers>.fromOpaque(ref).takeUnretainedValue().removed(iterator)
+                },Unmanaged.passUnretained(self).toOpaque(),&terminated) == KERN_SUCCESS {
+                removed(terminated)
+            }
             if IOServiceAddMatchingNotification(p,kIOFirstMatchNotification,
                 IOServiceMatching("IOHIDEventService"), { ref, iterator in
                     guard let ref = ref else { return }
@@ -102,23 +133,49 @@ final class Modifiers {
             let service = IOIteratorNext(services)
             guard service != 0 else { return }
             defer { IOObjectRelease(service) }
-            if X87.candidate(service) != nil { refresh(after:0.35) }
+            if let location = X87.candidate(service), X87.location == nil || X87.location == location {
+                refresh(after:0.35)
+            }
+        }
+    }
+    private func removed(_ services: io_iterator_t) {
+        while true {
+            let service = IOIteratorNext(services)
+            guard service != 0 else { return }
+            defer { IOObjectRelease(service) }
+            guard enabled, let deviceID else { continue }
+            // The product properties may have disappeared by termination.
+            if let removed = X87.registryID(service) {
+                guard removed == deviceID else { continue }
+            } else if X87.devices().contains(where:{ $0.registryID == deviceID }) {
+                continue
+            }
+            disconnected()
+            // A replacement service may have arrived before this notification.
+            refresh(after:0.35)
         }
     }
     func refresh(after delay: Double = 0.0, retry: Bool = true) {
         guard enabled else { return }
-        work?.cancel()
+        invalidateWork()
         if X87.location == nil { X87.bindIfUnique() }
-        if X87.location == nil { changed?(.absent); return }
-        let remote = streaming, light = locked
+        let matches = X87.devices().filter { $0.location == X87.location }
+        guard matches.count == 1, let id = matches.first?.registryID else {
+            disconnected()
+            return
+        }
+        if let deviceID, deviceID != id { disconnected() }
+        deviceID = id
+        let remote = streaming, light = locked, request = generation, swap = correctAlt
         let item = DispatchWorkItem { [weak self] in
             guard let self = self else { return }
-            let result = self.set(true,remote:remote)
+            let result = self.set(true,remote:remote).verified(remote:remote,swap:swap)
             if result == .mapped || result == .capsOnly { self.indicator(light) }
             DispatchQueue.main.async {
-                guard self.enabled, self.streaming == remote else { return }
+                guard self.enabled, self.generation == request, self.streaming == remote,
+                      self.correctAlt == swap else { return }
                 self.changed?(result)
-                if retry && (result == .absent || result == .error || (result == .empty && !remote)) {
+                if retry && (result == .absent || result == .error) {
                     self.refresh(after:1.5,retry:false)
                 }
             }
@@ -130,11 +187,14 @@ final class Modifiers {
         guard enabled else { return }
         enabled = false
         locked = false
-        work?.cancel()
+        invalidateWork()
+        deviceID = nil
+        X87.forgetSenders()
         queue.sync { _ = self.set(false) }
     }
     deinit {
         if iterator != 0 { IOObjectRelease(iterator) }
+        if terminated != 0 { IOObjectRelease(terminated) }
         if let p = port { IONotificationPortDestroy(p) }
     }
 }

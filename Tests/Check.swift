@@ -108,6 +108,7 @@ import Carbon.HIToolbox
             let output = NSEvent(cgEvent:translate(input,kVK_ANSI_A,ctrl))!
             check(output.modifierFlags.intersection([.command,.control,.option,.shift]) == .control && output.keyCode == 0 && output.type == (down ? .keyDown : .keyUp),"WeChat event")
         }
+        regressionChecks(check)
         print("OK: \(count) offline checks. No keys posted.")
     }
 }

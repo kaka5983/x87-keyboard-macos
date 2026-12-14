@@ -3,8 +3,9 @@ set -euo pipefail
 cd "$(dirname "$0")/.."
 mkdir -p .build
 swiftc -warnings-as-errors -o .build/keys \
-    Sources/{Actions,Device,Keyboard,Modifiers,Rules,StreamKeys}.swift Tests/Check.swift
+    Sources/{Actions,Device,FileMove,Keyboard,KeyState,Modifiers,Rules,StreamKeys,TapSession}.swift \
+    Tests/{Check,Regression}.swift
 .build/keys
 swiftc -warnings-as-errors -o .build/stream \
-    Sources/{Rules,StreamKeys}.swift Tests/StreamCheck.swift
+    Sources/{KeyState,Rules,StreamKeys}.swift Tests/StreamCheck.swift
 .build/stream

@@ -70,22 +70,31 @@ struct AltFilter {
 }
 
 final class Keyboard {
-    var tap: CFMachPort?
+    private var tap: CFMachPort?
+    var tapFailed: (() -> Void)?
+    var listening: Bool {
+        guard let tap, CFMachPortIsValid(tap) else { return false }
+        return CGEvent.tapIsEnabled(tap:tap)
+    }
     var paused = false { didSet { reset() } }
     var shiftSwitch = !UserDefaults.standard.bool(forKey:"noShift")
-    var ready = false { didSet { if !ready { reset() } } }
+    var ready = false
     var weChatEnabled = !UserDefaults.standard.bool(forKey:"noWeChat")
     var physicalAlt: Mods = alt
     private(set) var caps = X87Caps()
     var capsChanged: ((Bool) -> Void)?
     private var altFilter = AltFilter()
     func reloadFilter() { altFilter = AltFilter() }
-    private var stream = StreamKeys()
-    private var pressed: [Int:Action] = [:]
+    private var keys = KeyState()
     private var switchHeld = false
     private var ctrlHeld = false
     private var shiftPress: (Int,TimeInterval,pid_t)?
-    private let fileMove = FileMove()
+    private let fileMove: FileMove
+    private let changeLanguage: () -> Void
+    init(fileMove: FileMove = FileMove(), changeLanguage: @escaping () -> Void = toggleLanguage) {
+        self.fileMove = fileMove
+        self.changeLanguage = changeLanguage
+    }
     private func commandEvent(_ down: Bool, _ flags: Mods, _ proxy: CGEventTapProxy?) {
         guard let e = CGEvent(keyboardEventSource:nil, virtualKey:CGKeyCode(kVK_Command),keyDown:down) else { return }
         e.type = .flagsChanged
@@ -99,11 +108,32 @@ final class Keyboard {
         switchHeld = false
         shiftPress = nil
         ctrlHeld = false
-        stream = StreamKeys()
-        pressed.removeAll()
+        keys = KeyState()
         fileMove.clear()
     }
+    func suspend() {
+        ready = false
+        reset()
+    }
+    func detach() {
+        suspend()
+        if let tap { CFMachPortInvalidate(tap) }
+        tap = nil
+    }
+    func focus(_ pid: pid_t?, remote: Bool) {
+        guard keys.owner != pid else { return }
+        if switchHeld && (remote || pid == nil) {
+            commandEvent(false,[],nil)
+            switchHeld = false
+        }
+        shiftPress = nil
+        ctrlHeld = false
+        caps.release()
+        keys.focus(pid)
+        fileMove.cancelPending()
+    }
     func install() -> Bool {
+        detach()
         guard X87.supported else { return false }
         let events: [CGEventType] = [.keyDown,.keyUp,.flagsChanged,.leftMouseDown,.leftMouseUp,
                                      .leftMouseDragged,.rightMouseDown,.otherMouseDown,.scrollWheel]
@@ -117,25 +147,41 @@ final class Keyboard {
         guard let tap = tap else { return false }
         CFRunLoopAddSource(CFRunLoopGetMain(),CFMachPortCreateRunLoopSource(nil,tap,0),.commonModes)
         CGEvent.tapEnable(tap:tap,enable:true)
-        return CGEvent.tapIsEnabled(tap:tap)
+        if listening { return true }
+        detach()
+        return false
+    }
+    func mouseFlags(_ flags: Mods, _ type: CGEventType, context: @autoclosure () -> Context?) -> Mods {
+        guard ready, !paused, ctrlHeld, flags.contains(ctrl),
+              [.leftMouseDown,.leftMouseDragged,.leftMouseUp,.scrollWheel].contains(type),
+              let app = context(), !app.remote, !app.terminal else { return flags }
+        return replacing(flags,with:flags.intersection(mainMods).subtracting(ctrl).union(cmd))
     }
     func handle(_ proxy: CGEventTapProxy, _ type: CGEventType, _ e: CGEvent) -> CGEvent? {
         if type == .tapDisabledByTimeout || type == .tapDisabledByUserInput {
             reset()
-            if let tap = tap { CGEvent.tapEnable(tap:tap,enable:true) }
+            if let tap, CFMachPortIsValid(tap), AXIsProcessTrusted() {
+                CGEvent.tapEnable(tap:tap,enable:true)
+            }
+            if !listening {
+                ready = false
+                DispatchQueue.main.async { [weak self] in self?.tapFailed?() }
+            }
             return e
         }
-        guard ready, !paused else { return e }
+        guard !paused else { return e }
+        if type == .keyDown || type == .leftMouseDown || type == .rightMouseDown || type == .otherMouseDown {
+            // Any new action, including one on another keyboard, ends the
+            // confirmation window before that action can change the board.
+            fileMove.cancelPending()
+        }
         let flags = e.flags
         if type != .flagsChanged && type != .keyDown && type != .keyUp {
             shiftPress = nil
-            if ctrlHeld && flags.contains(ctrl) && [.leftMouseDown,.leftMouseDragged,.leftMouseUp,.scrollWheel].contains(type),
-               let id = NSWorkspace.shared.frontmostApplication?.bundleIdentifier?.lowercased() {
-                let context = Context(id:id)
-                if !context.remote && !context.terminal {
-                    e.flags = replacing(flags,with:flags.intersection(mainMods).subtracting(ctrl).union(cmd))
-                }
-            }
+            let out = mouseFlags(flags,type,context:NSWorkspace.shared.frontmostApplication?.bundleIdentifier.map {
+                Context(id:$0.lowercased())
+            })
+            if out != flags { e.flags = out }
             return e
         }
         guard X87.accepts(e) else {
@@ -143,9 +189,19 @@ final class Keyboard {
             if type == .flagsChanged && !flags.contains(ctrl) { ctrlHeld = false }
             return e
         }
-        let key = Int(e.getIntegerValueField(.keyboardEventKeycode))
-        guard let active = NSWorkspace.shared.frontmostApplication, let id = active.bundleIdentifier else { return e }
-        let app = Context(id:id.lowercased()), pid = active.processIdentifier
+        guard let active = NSWorkspace.shared.frontmostApplication, let id = active.bundleIdentifier else {
+            focus(nil,remote:false)
+            return e
+        }
+        return handleKey(proxy,type,e,Context(id:id.lowercased()),active.processIdentifier)
+    }
+    func handleKey(_ proxy: CGEventTapProxy?, _ type: CGEventType, _ e: CGEvent,
+                   _ app: Context, _ pid: pid_t) -> CGEvent? {
+        let flags = e.flags, key = Int(e.getIntegerValueField(.keyboardEventKeycode))
+        focus(pid,remote:app.remote)
+        let repeating = e.getIntegerValueField(.keyboardEventAutorepeat) != 0
+        if type != .flagsChanged && keys.consumeTail(key,type,repeating:repeating) { return nil }
+        guard ready else { return e }
         if type == .flagsChanged {
             if switchHeld && !flags.contains(alt) {
                 commandEvent(false,flags,proxy)
@@ -155,18 +211,21 @@ final class Keyboard {
             let prev = shiftPress
             shiftPress = nil
             if (key == kVK_Shift || key == kVK_RightShift) && shiftSwitch && !app.remote {
-                if flags.intersection(mainMods) == shift && pressed.isEmpty {
+                if flags.intersection(mainMods) == shift && keys.canStartShiftTap {
                     shiftPress = (key,ProcessInfo.processInfo.systemUptime,pid)
                 } else if flags.intersection(mainMods).isEmpty, let (k,when,origin) = prev, k == key, origin == pid,
                           ProcessInfo.processInfo.systemUptime - when < 0.32 {
-                    DispatchQueue.main.async { toggleLanguage() }
+                    DispatchQueue.main.async { [weak self] in
+                        guard let self, self.ready, !self.paused, self.keys.owner == pid else { return }
+                        self.changeLanguage()
+                    }
                 }
             }
             if switchHeld { e.flags = replacing(flags,with:[cmd,flags.intersection(shift)]) }
             return e
         }
         shiftPress = nil
-        let repeating = e.getIntegerValueField(.keyboardEventAutorepeat) != 0
+        if type == .keyUp && key == kVK_ANSI_X { fileMove.observe() }
         if key == kVK_F18 {
             if app.remote {
                 // A foreground change can race the device mapping by a few ms.
@@ -176,31 +235,31 @@ final class Keyboard {
             if caps.press(type,repeating:repeating) { capsChanged?(caps.on) }
             return nil
         }
-        if stream.route(e,type,key,app,pid) { return nil }
+        if keys.stream.route(e,type,key,app,pid) { return nil }
         if type == .keyUp || repeating {
-            guard let rule = type == .keyUp ? pressed.removeValue(forKey:key) : pressed[key] else {
+            guard let rule = type == .keyUp ? keys.actions.removeValue(forKey:key) : keys.actions[key] else {
                 caps.apply(e,key:key,app:app)
                 return e
             }
             if case .key(let dest,let mods) = rule { return translate(e,dest,mods) }
             return nil
         }
-        pressed[key] = nil
+        keys.actions[key] = nil
         guard !app.remote else { return e }
         if altFilter.ignores(key,flags,app,physicalAlt) {
-            pressed[key] = .ignore
+            keys.actions[key] = .ignore
             return nil
         }
         if weChatEnabled && weChatKey(key,flags,app,physicalAlt),
            !NSRunningApplication.runningApplications(withBundleIdentifier:"com.tencent.xinWeChat").isEmpty {
-            pressed[key] = .key(kVK_ANSI_A,ctrl)
+            keys.actions[key] = .key(kVK_ANSI_A,ctrl)
             return translate(e,kVK_ANSI_A,ctrl)
         }
         let mods = flags
-        let files = app.finder && [kVK_Return,kVK_ANSI_KeypadEnter,kVK_F2,kVK_Delete,kVK_ForwardDelete,
-            kVK_ANSI_X,kVK_ANSI_V,kVK_ANSI_L,kVK_ANSI_H,kVK_UpArrow,kVK_Home,kVK_End].contains(key)
-            && fileView(pid)
-        let moving = files && key == kVK_ANSI_V && fileMove.ready()
+        let context = needsFinderFocus(key,mods,app)
+            ? finderFocus(pid,checkSelection:key == kVK_ANSI_X) : .other
+        let files = context.files
+        let moving = files && key == kVK_ANSI_V && fileMove.ready(pid)
         guard var rule = action(key,mods,app,files:files,moving:moving) else {
             caps.apply(e,key:key,app:app)
             return e
@@ -212,7 +271,7 @@ final class Keyboard {
             }
             rule = .key(kVK_Tab,[cmd,flags.intersection(shift)])
         } else if rule == .cut {
-            fileMove.begin()
+            fileMove.begin(pid,selected:context.selected)
             rule = .key(kVK_ANSI_C,cmd)
         } else if rule == .move {
             fileMove.clear()
@@ -220,13 +279,15 @@ final class Keyboard {
         } else if rule == .screenshot {
             rule = .key(kVK_ANSI_4,[ctrl,cmd,shift])
         }
-        pressed[key] = rule
+        keys.actions[key] = rule
         if case .key(let dest,let out) = rule {
             if key == kVK_ANSI_C { fileMove.clear() }
             return translate(e,dest,out)
         }
-        DispatchQueue.main.async {
-            if rule == .input { toggleLanguage() } else { systemAction(rule,pid) }
+        DispatchQueue.main.async { [weak self] in
+            guard let self, self.ready, !self.paused, self.keys.owner == pid,
+                  NSWorkspace.shared.frontmostApplication?.processIdentifier == pid else { return }
+            if rule == .input { self.changeLanguage() } else { systemAction(rule,pid) }
         }
         return nil
     }

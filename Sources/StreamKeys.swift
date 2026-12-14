@@ -5,12 +5,17 @@ import AppKit
 // No input is sent to a background application or a different keyboard.
 struct StreamKeys {
     private var owner: pid_t?
-    private var held = Set<Int>()
+    private(set) var held = Set<Int>()
     mutating func route(_ e: CGEvent, _ type: CGEventType, _ key: Int, _ app: Context, _ pid: pid_t) -> Bool {
         if owner != pid { held.removeAll(); owner = nil }
         guard app.id == "com.moonlight-stream.moonlight" else { return false }
         if type == .keyDown {
-            guard e.flags.contains(ctrl) else { return false }
+            if e.getIntegerValueField(.keyboardEventAutorepeat) != 0 {
+                guard held.contains(key), e.flags.contains(ctrl) else { return held.contains(key) }
+            } else {
+                held.remove(key)
+                guard e.flags.contains(ctrl) else { return false }
+            }
             owner = pid
             held.insert(key)
         } else if type == .keyUp {

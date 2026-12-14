@@ -24,12 +24,27 @@ func frontAX(_ pid: pid_t) -> AXUIElement {
     return ax
 }
 
-func fileView(_ pid: pid_t) -> Bool {
+struct FinderFocus {
+    let files: Bool
+    let selected: Bool
+    static let other = FinderFocus(files:false,selected:false)
+}
+
+func finderFocus(_ pid: pid_t, checkSelection: Bool) -> FinderFocus {
     guard let elem = attr(frontAX(pid), kAXFocusedUIElementAttribute),
           CFGetTypeID(elem) == AXUIElementGetTypeID(),
-          let role = attr(elem as! AXUIElement, kAXRoleAttribute) as? String else { return false }
-    return ["AXOutline","AXList","AXScrollArea","AXTable","AXColumn","AXRow","AXCell","AXGrid",
-            "AXGroup","AXBrowser","AXImage","AXLayoutArea","AXCollection","AXIcon","AXWindow"].contains(role)
+          let role = attr(elem as! AXUIElement, kAXRoleAttribute) as? String,
+          ["AXOutline","AXList","AXScrollArea","AXTable","AXColumn","AXRow","AXCell","AXGrid",
+           "AXGroup","AXBrowser","AXImage","AXLayoutArea","AXCollection","AXIcon","AXWindow"].contains(role)
+        else { return .other }
+    let focus = elem as! AXUIElement
+    // Ask for counts only; do not fetch names, paths, or clipboard contents.
+    let selected = checkSelection && (
+        [kAXSelectedChildrenAttribute,kAXSelectedRowsAttribute,kAXSelectedCellsAttribute].contains { key in
+            var count = 0
+            return AXUIElementGetAttributeValueCount(focus,key as CFString,&count) == .success && count > 0
+        } || attr(focus,kAXSelectedAttribute) as? Bool == true)
+    return FinderFocus(files:true,selected:selected)
 }
 
 func positionWindow(_ task: Action, _ pid: pid_t) {
@@ -78,18 +93,5 @@ func systemAction(_ a: Action, _ pid: pid_t) {
         try? p.run()
     case .left,.right,.maximize,.minimize: positionWindow(a,pid)
     default: break
-    }
-}
-
-final class FileMove {
-    private var copied: Int?
-    func clear() { copied = nil }
-    func begin() {
-        // Check the generation and advertised types only. Never read file names or contents.
-        copied = NSPasteboard.general.changeCount + 1
-    }
-    func ready() -> Bool {
-        guard let count = copied, NSPasteboard.general.changeCount == count else { return false }
-        return NSPasteboard.general.types?.contains(.fileURL) == true
     }
 }

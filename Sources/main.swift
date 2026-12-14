@@ -6,9 +6,11 @@ final class Agent: NSObject, NSApplicationDelegate, NSMenuDelegate {
     private let modifiers = Modifiers()
     private var layout = Modifiers.State.absent
     var status: NSStatusItem!
-    private var retry: Timer?
-    private var active = false
+    private var healthTimer: Timer?
+    private let session = TapSession()
+    private var active: Bool { session.active }
     private var remote = false
+    private var applying = false
     func applicationDidFinishLaunching(_ note: Notification) {
         status = NSStatusBar.system.statusItem(withLength:NSStatusItem.variableLength)
         let menu = NSMenu()
@@ -18,17 +20,28 @@ final class Agent: NSObject, NSApplicationDelegate, NSMenuDelegate {
             self?.modifiers.capsChanged(locked)
             self?.display()
         }
+        keyboard.tapFailed = { [weak self] in self?.check() }
         foreground()
         NSWorkspace.shared.notificationCenter.addObserver(self,selector:#selector(foreground),
             name:NSWorkspace.didActivateApplicationNotification,object:nil)
         modifiers.changed = { [weak self] result in
             guard let self = self else { return }
+            self.applying = false
             self.layout = result
-            self.keyboard.ready = [.mapped,.capsOnly,.stream].contains(result) ||
-                (result == .empty && self.remote && !self.modifiers.correctAlt)
+            if self.active && !self.keyboard.paused &&
+                result == .target(remote:self.remote,swap:self.modifiers.correctAlt) {
+                self.keyboard.ready = true
+            } else {
+                self.keyboard.suspend()
+            }
             self.display()
         }
-        tryInstall()
+        updateSession()
+        display()
+        healthTimer = Timer.scheduledTimer(withTimeInterval:4,repeats:true) { [weak self] _ in
+            guard let self else { return }
+            if self.updateSession() { self.display() }
+        }
         if !AXIsProcessTrusted() && !UserDefaults.standard.bool(forKey:"asked") {
             UserDefaults.standard.set(true,forKey:"asked")
             let options = [kAXTrustedCheckOptionPrompt.takeUnretainedValue() as String:true] as CFDictionary
@@ -40,49 +53,65 @@ final class Agent: NSObject, NSApplicationDelegate, NSMenuDelegate {
             name:NSWorkspace.sessionDidResignActiveNotification,object:nil)
         NSWorkspace.shared.notificationCenter.addObserver(self,selector:#selector(wake),
             name:NSWorkspace.didWakeNotification,object:nil)
+        NSWorkspace.shared.notificationCenter.addObserver(self,selector:#selector(wake),
+            name:NSWorkspace.sessionDidBecomeActiveNotification,object:nil)
     }
     @objc func clear() { keyboard.reset() }
     @objc func foreground() {
-        guard let id = NSWorkspace.shared.frontmostApplication?.bundleIdentifier else { return }
+        guard let front = NSWorkspace.shared.frontmostApplication, let id = front.bundleIdentifier else {
+            keyboard.focus(nil,remote:false)
+            return
+        }
         let next = Context(id:id.lowercased()).remote
+        keyboard.focus(front.processIdentifier,remote:next)
         guard next != remote else { return }
         remote = next
-        keyboard.reset()
+        applying = active && !keyboard.paused
         modifiers.foreground(next)
         if active { display() }
     }
-    @objc func wake() { foreground(); modifiers.refresh(after:0.35) }
-    func applicationWillTerminate(_ note: Notification) { clear(); modifiers.stop() }
-    func tryInstall() {
-        if !active && AXIsProcessTrusted() {
-            active = keyboard.install()
-            if active { modifiers.start() }
-        }
-        if active { retry?.invalidate(); retry = nil }
-        else if retry == nil {
-            retry = Timer.scheduledTimer(withTimeInterval:4,repeats:true) { [weak self] _ in self?.tryInstall() }
-        }
+    @objc func wake() {
+        updateSession()
+        foreground()
+        modifiers.refresh(after:0.35)
         display()
+    }
+    func applicationWillTerminate(_ note: Notification) {
+        healthTimer?.invalidate()
+        keyboard.detach()
+        modifiers.stop()
+    }
+    @discardableResult private func updateSession() -> Bool {
+        let changed = session.reconcile(trusted:AXIsProcessTrusted(),listening:keyboard.listening,paused:keyboard.paused,
+            stop:{ self.keyboard.detach(); self.modifiers.stop() },
+            install:{ self.keyboard.install() },
+            start:{ self.modifiers.start(locked:self.keyboard.caps.on) })
+        if !active { applying = false; layout = .absent }
+        return changed
     }
     var statusText: String {
         if !X87.supported { return "系统不支持识别按键来源" }
         if !active { return AXIsProcessTrusted() ? "无法启用，请重新检查" : "需辅助功能权限" }
         if keyboard.paused { return "已暂停" }
-        let locations = X87.candidates()
-        if locations.isEmpty { return "等待蓝牙连接" }
-        if X87.location == nil && locations.count > 1 { return "请只连接一把 X87 再绑定" }
-        if X87.select(from:locations,saved:X87.location) == nil { return "等待已绑定的 X87" }
+        if applying { return "切换键位中" }
+        if layout == .absent {
+            let locations = X87.candidates()
+            if locations.isEmpty { return "等待蓝牙连接" }
+            if X87.location == nil && locations.count > 1 { return "请只连接一把 X87 再绑定" }
+            if X87.select(from:locations,saved:X87.location) == nil { return "等待已绑定的 X87" }
+        }
         if layout == .other { return "检测到其他映射，已停止改键" }
         if !keyboard.ready { return "映射未就绪，请重新检查" }
         return remote ? "已连接 · 远程模式" : "已连接 · 本地模式"
     }
     func display() {
         status.button?.title = !active ? "X87 !" : keyboard.paused ? "X87 ‖" :
-            !keyboard.ready ? (layout == .absent ? "X87 …" : "X87 !") :
+            applying ? "X87 …" : !keyboard.ready ? (layout == .absent ? "X87 …" : "X87 !") :
             keyboard.caps.on && !remote ? "X87 ⇪" : "X87"
         status.button?.toolTip = X87.product + " · " + statusText
     }
     func menuNeedsUpdate(_ menu: NSMenu) {
+        updateSession()
         menu.removeAllItems()
         func add(_ title: String, _ sel: Selector? = nil, _ check: Bool = false) {
             let item = NSMenuItem(title:title,action:sel,keyEquivalent:"")
@@ -109,17 +138,18 @@ final class Agent: NSObject, NSApplicationDelegate, NSMenuDelegate {
         add("退出 X87 键盘助手", #selector(quit))
     }
     @objc func check() {
-        if active {
-            keyboard.reloadFilter()
-            modifiers.refresh()
-            display()
-        } else { tryInstall() }
+        keyboard.reloadFilter()
+        updateSession()
+        foreground()
+        if active && !keyboard.paused { modifiers.refresh() }
+        display()
     }
     @objc func pause() {
         keyboard.ready = false
+        applying = false
         keyboard.paused.toggle()
         if keyboard.paused { modifiers.stop() }
-        else { keyboard.reloadFilter(); modifiers.start() }
+        else { keyboard.reloadFilter(); modifiers.start(locked:keyboard.caps.on) }
         display()
     }
     @objc func weChat() {
@@ -142,7 +172,9 @@ final class Agent: NSObject, NSApplicationDelegate, NSMenuDelegate {
     }
     @objc func swap() {
         UserDefaults.standard.set(modifiers.correctAlt,forKey:"nativeOrder")
+        applying = active && !keyboard.paused
         modifiers.refresh()
+        display()
     }
     @objc func rebind() {
         guard keyboard.paused else { return }

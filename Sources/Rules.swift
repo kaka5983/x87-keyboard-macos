@@ -33,6 +33,19 @@ struct Context {
     var code: Bool { id.hasPrefix("com.microsoft.vscode") || id.hasPrefix("com.todesktop.") || id.hasPrefix("com.jetbrains.") }
 }
 
+func needsFinderFocus(_ key: Int, _ flags: Mods, _ app: Context) -> Bool {
+    guard app.finder else { return false }
+    let base = flags.intersection(mainMods).subtracting(shift)
+    switch key {
+    case kVK_ANSI_X,kVK_ANSI_V,kVK_ANSI_L,kVK_ANSI_H,kVK_LeftArrow,kVK_RightArrow,kVK_DownArrow:
+        return base == ctrl
+    case kVK_UpArrow: return base == ctrl || base == alt
+    case kVK_Return,kVK_ANSI_KeypadEnter,kVK_F2,kVK_Delete,kVK_ForwardDelete,kVK_Home,kVK_End,kVK_F3:
+        return true
+    default: return false
+    }
+}
+
 // Only translate well-defined shortcuts. Keep other combinations available to each app.
 func action(_ k: Int, _ flags: Mods, _ app: Context, files: Bool = false, moving: Bool = false) -> Action? {
     if app.remote || app.id.isEmpty { return nil }

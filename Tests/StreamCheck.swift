@@ -30,13 +30,28 @@ import Carbon.HIToolbox
             precondition(stream.route(down,.keyDown,key,client,getpid()))
             precondition(stream.route(up,.keyUp,key,client,getpid()))
         }
+        // The real client releases its keys on losing focus. A late repeat
+        // or key-up must not go into the newly active local application.
+        var state = KeyState()
+        state.focus(getpid())
+        let key = kVK_ANSI_A
+        let down = CGEvent(keyboardEventSource:nil,virtualKey:CGKeyCode(key),keyDown:true)!
+        down.flags = ctrl
+        precondition(!state.consumeTail(key,.keyDown,repeating:false))
+        precondition(state.stream.route(down,.keyDown,key,client,getpid()))
+        state.focus(getpid()+1)
+        precondition(state.stream.held.isEmpty)
+        precondition(state.consumeTail(key,.keyDown,repeating:true))
+        precondition(state.consumeTail(key,.keyUp,repeating:false))
+        precondition(!state.consumeTail(key,.keyDown,repeating:false))
+        let expected = tests.flatMap{ [$0,1000+$0] } + [key]
         let until = Date().addingTimeInterval(0.6)
         while let ev = app.nextEvent(matching:.any,until:until,inMode:.default,dequeue:true) {
             app.sendEvent(ev)
-            if Date() >= until || delivered.count == 6 { break }
+            if Date() >= until || delivered.count == expected.count { break }
         }
         if let monitor = monitor { NSEvent.removeMonitor(monitor) }
         print("loopback, own PID only:",delivered)
-        precondition(delivered == tests.flatMap{ [$0,1000+$0] })
+        precondition(delivered == expected)
     }
 }
